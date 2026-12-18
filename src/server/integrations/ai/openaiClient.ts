@@ -1,8 +1,20 @@
+import { randomUUID } from 'node:crypto';
 import OpenAI from 'openai';
 import { getPool } from '@/server/infra/db/pool';
 import { writeSystemLog } from '@/server/infra/logging/systemLogger';
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
+const OPENCODE_HOST_RE = /(^|\.)opencode\.ai$/i;
+
+// OpenCode Go requires a stable per-conversation session header so requests can
+// be routed; without it the gateway rejects calls with MissingSessionID.
+function isOpenCodeBaseUrl(value: string): boolean {
+  try {
+    return OPENCODE_HOST_RE.test(new URL(value).hostname);
+  } catch {
+    return false;
+  }
+}
 
 interface OpenAIClientLoggingInput {
   source?: string;
@@ -53,11 +65,14 @@ function isRetryableConnectionError(err: unknown): boolean {
   );
 }
 
-function buildOpenAIClient(apiBaseUrl: string, apiKey: string): OpenAI {
+function buildOpenAIClient(apiBaseUrl: string, apiKey: string, sessionId?: string): OpenAI {
   return new OpenAI({
     apiKey,
     baseURL: apiBaseUrl,
     dangerouslyAllowBrowser: true,
+    ...(sessionId
+      ? { defaultHeaders: { 'x-opencode-session': sessionId } }
+      : {}),
   });
 }
 
@@ -115,7 +130,8 @@ export function createOpenAIClient(
 ) {
   const apiBaseUrl = normalizeBaseUrl(input.apiBaseUrl);
   const fallbackApiBaseUrl = getDockerFallbackBaseUrl(apiBaseUrl);
-  const client = buildOpenAIClient(apiBaseUrl, input.apiKey);
+  const openCodeSessionId = isOpenCodeBaseUrl(apiBaseUrl) ? randomUUID() : undefined;
+  const client = buildOpenAIClient(apiBaseUrl, input.apiKey, openCodeSessionId);
   const logging = input.source && input.requestLabel ? {
     source: input.source,
     requestLabel: input.requestLabel,
@@ -139,7 +155,11 @@ export function createOpenAIClient(
         }
 
         requestApiBaseUrl = fallbackApiBaseUrl;
-        const fallbackClient = buildOpenAIClient(fallbackApiBaseUrl, input.apiKey);
+        const fallbackClient = buildOpenAIClient(
+          fallbackApiBaseUrl,
+          input.apiKey,
+          openCodeSessionId,
+        );
         result = await fallbackClient.chat.completions.create(payload, requestOptions);
       }
 
